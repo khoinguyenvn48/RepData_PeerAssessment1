@@ -5,21 +5,195 @@ output:
     keep_md: true
 ---
 
+```{r setup, echo = TRUE}
+knitr::opts_chunk$set(echo = TRUE, fig.path = "figure/", fig.width = 8, fig.height = 5)
+library(ggplot2)
+options(scipen = 999)
+```
+
+This report analyses two months (October and November 2012) of step counts from
+one anonymous person, recorded in 5-minute intervals by an activity monitor.
 
 ## Loading and preprocessing the data
 
+The zipped data ships with this repository, so the code reads it directly from
+`activity.zip`.
 
+```{r load}
+activity <- read.csv(unz("activity.zip", "activity.csv"),
+                     colClasses = c("integer", "character", "integer"))
+activity$date <- as.Date(activity$date)
+str(activity)
+```
+
+The `interval` identifier is a clock time written as a number: 835 means 08:35.
+It therefore jumps from 55 to 100 at each hour. Plotting it directly would leave
+a gap every hour, so I also compute the minutes since midnight and use those for
+the x-axis, labelled as clock times.
+
+```{r minutes}
+activity$minute <- (activity$interval %/% 100) * 60 + activity$interval %% 100
+
+clock_axis <- scale_x_continuous(
+  breaks = seq(0, 1440, by = 240),
+  labels = sprintf("%02d:00", seq(0, 24, by = 4))
+)
+```
 
 ## What is mean total number of steps taken per day?
 
+Missing values are ignored here. The formula interface of `aggregate()` drops
+rows with `NA`, so a day with no data at all is left out instead of being
+counted as a day with 0 steps.
 
+```{r total-per-day}
+daily <- aggregate(steps ~ date, data = activity, FUN = sum)
+head(daily)
+nrow(daily)
+```
+
+```{r histogram-daily-steps}
+ggplot(daily, aes(steps)) +
+  geom_histogram(binwidth = 2500, boundary = 0, fill = "steelblue", colour = "white") +
+  labs(title = "Total steps per day (missing values ignored)",
+       x = "Total steps in a day", y = "Number of days") +
+  theme_bw()
+```
+
+```{r mean-median}
+mean_daily <- mean(daily$steps)
+median_daily <- median(daily$steps)
+c(mean = mean_daily, median = median_daily)
+```
+
+The mean is **`r sprintf("%.2f", mean_daily)`** steps per day and the median is
+**`r median_daily`** steps per day.
 
 ## What is the average daily activity pattern?
 
+```{r average-pattern}
+pattern <- aggregate(steps ~ interval + minute, data = activity, FUN = mean)
 
+ggplot(pattern, aes(minute, steps)) +
+  geom_line(colour = "steelblue") +
+  clock_axis +
+  labs(title = "Average steps in each 5-minute interval, across all days",
+       x = "5-minute interval (time of day)", y = "Average number of steps") +
+  theme_bw()
+```
+
+```{r busiest-interval}
+busiest <- pattern[which.max(pattern$steps), ]
+busiest
+```
+
+On average, interval **`r busiest$interval`** (the five minutes starting at
+`r sprintf("%02d:%02d", busiest$interval %/% 100, busiest$interval %% 100)`)
+contains the most steps, with a mean of `r sprintf("%.2f", busiest$steps)`.
 
 ## Imputing missing values
 
+### How many values are missing?
 
+```{r count-missing}
+n_missing <- sum(!complete.cases(activity))
+n_missing
+colSums(is.na(activity))
+table(table(activity$date[is.na(activity$steps)]))
+```
+
+There are **`r n_missing`** rows with missing values, all in `steps`. The last
+table shows that they fall on 8 days that each lack all 288 intervals. No day is
+only partly missing.
+
+### Strategy
+
+Because the missing days have no data at all, a mean or median for that day
+cannot be calculated. Instead, I replace each missing value with **the mean for
+that 5-minute interval across all the other days**, which keeps the daily pattern.
+
+```{r impute}
+interval_mean <- pattern$steps[match(activity$interval, pattern$interval)]
+
+activity_filled <- activity
+activity_filled$steps <- ifelse(is.na(activity$steps), interval_mean, activity$steps)
+
+sum(is.na(activity_filled$steps))
+dim(activity_filled)
+```
+
+### Total steps per day after imputing
+
+```{r histogram-daily-steps-imputed}
+daily_filled <- aggregate(steps ~ date, data = activity_filled, FUN = sum)
+
+ggplot(daily_filled, aes(steps)) +
+  geom_histogram(binwidth = 2500, boundary = 0, fill = "darkorange", colour = "white") +
+  labs(title = "Total steps per day (missing values imputed)",
+       x = "Total steps in a day", y = "Number of days") +
+  theme_bw()
+```
+
+```{r compare}
+comparison <- data.frame(
+  data   = c("missing ignored", "missing imputed"),
+  days   = c(nrow(daily), nrow(daily_filled)),
+  mean   = c(mean(daily$steps), mean(daily_filled$steps)),
+  median = c(median(daily$steps), median(daily_filled$steps)),
+  sd     = c(sd(daily$steps), sd(daily_filled$steps))
+)
+knitr::kable(comparison, digits = 2)
+```
+
+**Do the values differ?** The mean is unchanged at
+`r sprintf("%.2f", mean(daily_filled$steps))`. The median moves only slightly,
+from `r median_daily` to `r sprintf("%.2f", median(daily_filled$steps))`, and is
+now equal to the mean.
+
+**What is the impact?** Each of the 8 missing days receives the same total, which
+is the average day. This adds 8 days to the middle bar of the histogram and
+leaves the other bars as they were. The centre hardly changes, but the
+distribution looks less variable than the observed data: the standard deviation
+falls from `r sprintf("%.0f", sd(daily$steps))` to
+`r sprintf("%.0f", sd(daily_filled$steps))`.
 
 ## Are there differences in activity patterns between weekdays and weekends?
+
+`weekdays()` returns day names in the computer's own language, so comparing them
+with "Saturday" can fail on a non-English system. I use the day number instead
+(0 = Sunday, 6 = Saturday), which gives the same result everywhere.
+
+```{r day-type}
+day_number <- as.POSIXlt(activity_filled$date)$wday
+activity_filled$day_type <- factor(ifelse(day_number %in% c(0, 6), "weekend", "weekday"),
+                                   levels = c("weekday", "weekend"))
+table(activity_filled$day_type) / 288   # number of days of each type
+```
+
+```{r weekday-weekend-panel, fig.height = 6}
+pattern_type <- aggregate(steps ~ minute + day_type, data = activity_filled, FUN = mean)
+
+ggplot(pattern_type, aes(minute, steps)) +
+  geom_line(colour = "steelblue") +
+  facet_wrap(~ day_type, ncol = 1) +
+  clock_axis +
+  labs(title = "Average steps in each 5-minute interval, by type of day",
+       x = "5-minute interval (time of day)", y = "Average number of steps") +
+  theme_bw()
+```
+
+```{r weekday-weekend-summary}
+aggregate(steps ~ day_type, data = pattern_type, FUN = max)   # height of the peak
+aggregate(steps ~ day_type, data = pattern_type, FUN = sum)   # average daily total
+```
+
+Yes, the patterns differ. On weekdays, activity starts earlier and has one sharp
+morning peak, followed by a quieter day. On weekends, it starts later, the
+morning peak is lower, and steps are spread more evenly through the afternoon.
+The average daily total is also higher on weekends.
+
+## Session information
+
+```{r session}
+sessionInfo()
+```
